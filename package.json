@@ -1,0 +1,68 @@
+{
+  "name": "ai-resource-monitor",
+  "displayName": "AI Resource Monitor",
+  "description": "Monitor CPU, memory, GPU, and local AI/dev server processes from VS Code.",
+  "version": "0.0.1",
+  "publisher": "local",
+  "license": "MIT",
+  "keywords": [
+    "vscode",
+    "resource-monitor",
+    "ai",
+    "devtools",
+    "observability"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:aiResourceMonitor.showPanel",
+    "onCommand:aiResourceMonitor.refresh"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aiResourceMonitor.showPanel",
+        "title": "AI Resource Monitor: Show Panel"
+      },
+      {
+        "command": "aiResourceMonitor.refresh",
+        "title": "AI Resource Monitor: Refresh"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiResourceMonitor",
+          "title": "AI Monitor",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiResourceMonitor": [
+        {
+          "id": "aiResourceMonitorView",
+          "name": "AI Resource Monitor"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.4.5",
+    "@vscode/vsce": "^2.15.0"
+  }
+}
