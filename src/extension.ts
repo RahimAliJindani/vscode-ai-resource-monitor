@@ -23,6 +23,104 @@ type UsageCounters = {
     lastUpdated: string;
 };
 
+type MonitorSnapshot = {
+    topProcesses: ProcessInfo[];
+    aiProcesses: ProcessInfo[];
+    servers: ServerInfo[];
+    gpu: string;
+    counters: UsageCounters;
+};
+
+class StatusBarMonitor implements vscode.Disposable {
+    private readonly item: vscode.StatusBarItem;
+    private refreshTimer?: NodeJS.Timeout;
+    private stopTimer?: NodeJS.Timeout;
+
+    constructor() {
+        this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+        this.item.text = '$(pulse) AI Monitor';
+    }
+
+    start(): void {
+        void this.refresh();
+        this.refreshTimer = setInterval(() => {
+            void this.refresh();
+        }, 5000);
+
+        this.stopTimer = setTimeout(() => {
+            if (this.refreshTimer) {
+                clearInterval(this.refreshTimer);
+            }
+
+            this.item.text = '$(check) Scan Complete';
+            this.item.tooltip = 'AI Monitor scan finished. Run a refresh command or reload the window to scan again.';
+            this.item.show();
+        }, 120000);
+    }
+
+    async refresh(): Promise<void> {
+        const [cpuUsage, aiProcesses, activePorts, thermalInfo, gpuInfo] = await Promise.all([
+            getStatusBarCpuUsage(),
+            getStatusBarAIProcesses(),
+            getStatusBarPorts(),
+            getStatusBarThermalInfo(),
+            getStatusBarGpuInfo()
+        ]);
+
+        const cpuLines = cpuUsage.split('\n').filter(Boolean);
+        const topCpu = cpuLines[1] || 'No CPU data';
+
+        this.item.text = `$(pulse) CPU: ${topCpu.substring(0, 55)}`;
+
+        const tooltip = new vscode.MarkdownString(
+            [
+                '## AI Resource Monitor',
+                '',
+                '### 1. CPU / Memory',
+                '```text',
+                cpuUsage || 'No CPU data available.',
+                '```',
+                '',
+                '### 2. AI / Agentic Processes',
+                '```text',
+                aiProcesses || 'No AI agentic process detected.',
+                '```',
+                '',
+                '### 3. Listening Servers / Ports',
+                '```text',
+                activePorts || 'No listening server detected.',
+                '```',
+                '',
+                '### 4. Thermal',
+                '```text',
+                thermalInfo || 'No thermal data available.',
+                '```',
+                '',
+                '### 5. GPU',
+                '```text',
+                gpuInfo || 'No GPU data available.',
+                '```'
+            ].join('\n')
+        );
+
+        tooltip.isTrusted = true;
+        this.item.tooltip = tooltip;
+        this.item.show();
+    }
+
+    dispose(): void {
+        if (this.refreshTimer) {
+            clearInterval(this.refreshTimer);
+        }
+
+        if (this.stopTimer) {
+            clearTimeout(this.stopTimer);
+        }
+
+        this.item.dispose();
+    }
+}
+
 const COUNTER_NAMESPACE = 'ai-resource-monitor';
 const DOWNLOAD_COUNTER_KEY = 'downloads';
 const DEPLOY_COUNTER_KEY = 'deploys';
@@ -35,9 +133,9 @@ const DEFAULT_COUNTERS: UsageCounters = {
     lastUpdated: 'never'
 };
 
-function execShell(command: string): Promise<string> {
+function execShell(command: string, timeoutMs = 4000): Promise<string> {
     return new Promise((resolve) => {
-        exec(command, { maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        exec(command, { maxBuffer: 1024 * 1024, timeout: timeoutMs }, (error, stdout, stderr) => {
             if (error) {
                 resolve(stderr || '');
                 return;
@@ -49,8 +147,7 @@ function execShell(command: string): Promise<string> {
 
 function requestJson(url: string): Promise<any | undefined> {
     return new Promise((resolve) => {
-        https
-            .get(url, { headers: { 'User-Agent': 'ai-resource-monitor' } }, (res) => {
+        const req = https.get(url, { headers: { 'User-Agent': 'ai-resource-monitor' } }, (res) => {
                 let body = '';
 
                 res.on('data', chunk => {
@@ -64,8 +161,14 @@ function requestJson(url: string): Promise<any | undefined> {
                         resolve(undefined);
                     }
                 });
-            })
-            .on('error', () => resolve(undefined));
+        });
+
+        req.setTimeout(4000, () => {
+            req.destroy();
+            resolve(undefined);
+        });
+
+        req.on('error', () => resolve(undefined));
     });
 }
 
@@ -129,6 +232,33 @@ async function trackUsageOnActivate(context: vscode.ExtensionContext): Promise<v
     }
 }
 
+async function collectSnapshot(
+    context: vscode.ExtensionContext,
+    options: { refreshCounters: boolean }
+): Promise<MonitorSnapshot> {
+    const counters = options.refreshCounters
+        ? await syncUsageCounters(context, {
+            incrementDownload: false,
+            incrementDeploy: false
+        })
+        : getCachedCounters(context);
+
+    const [topProcesses, aiProcesses, servers, gpu] = await Promise.all([
+        getTopProcesses(),
+        getAISuspectProcesses(),
+        getListeningServers(),
+        getGpuInfo()
+    ]);
+
+    return {
+        topProcesses,
+        aiProcesses,
+        servers,
+        gpu,
+        counters
+    };
+}
+
 async function getTopProcesses(): Promise<ProcessInfo[]> {
     const platform = os.platform();
 
@@ -187,6 +317,11 @@ async function getAISuspectProcesses(): Promise<ProcessInfo[]> {
         'uvicorn',
         'gunicorn',
         'jupyter',
+        'claude',
+        'gemini',
+        'mcp',
+        'cloudcode',
+        'a2a-server',
         'chromium',
         'chrome'
     ];
@@ -194,6 +329,61 @@ async function getAISuspectProcesses(): Promise<ProcessInfo[]> {
     return all.filter(proc =>
         keywords.some(k => proc.command.toLowerCase().includes(k.toLowerCase()))
     );
+}
+
+async function getStatusBarAIProcesses(): Promise<string> {
+    const platform = os.platform();
+
+    if (platform === 'win32') {
+        return (await execShell('powershell "Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 Id,CPU,ProcessName | ConvertTo-Csv -NoTypeInformation"', 3000)).trim();
+    }
+
+    const command = 'ps aux | egrep "Claude|claude|Gemini|gemini|MCP|mcp|node|python|ollama|Code Helper|cloudcode|a2a-server" | grep -v egrep | head -12';
+    return (await execShell(command, 3000)).trim();
+}
+
+async function getStatusBarPorts(): Promise<string> {
+    const platform = os.platform();
+
+    if (platform === 'win32') {
+        return (await execShell('powershell "Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Csv -NoTypeInformation"', 3000)).trim();
+    }
+
+    return (await execShell('lsof -nP -iTCP -sTCP:LISTEN | head -15', 3000)).trim();
+}
+
+async function getStatusBarCpuUsage(): Promise<string> {
+    const platform = os.platform();
+
+    if (platform === 'win32') {
+        return (await execShell('powershell "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10 Id,CPU,PM,ProcessName | ConvertTo-Csv -NoTypeInformation"', 3000)).trim();
+    }
+
+    return (await execShell('ps -axo pid,pcpu,pmem,comm | sort -nrk 2 | head -10', 3000)).trim();
+}
+
+async function getStatusBarThermalInfo(): Promise<string> {
+    const platform = os.platform();
+
+    if (platform === 'darwin') {
+        return (await execShell('pmset -g thermlog | head -20', 2000)).trim();
+    }
+
+    if (platform === 'linux') {
+        return (await execShell('sensors | head -30', 2000)).trim();
+    }
+
+    return (await execShell('powershell "Get-WmiObject MSAcpi_ThermalZoneTemperature -Namespace root/wmi"', 3000)).trim();
+}
+
+async function getStatusBarGpuInfo(): Promise<string> {
+    const platform = os.platform();
+
+    if (platform === 'darwin') {
+        return (await execShell('system_profiler SPDisplaysDataType | egrep "Chipset Model|VRAM|Metal|Displays|Resolution" | head -20', 3000)).trim();
+    }
+
+    return (await execShell('nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits', 3000)).trim();
 }
 
 async function getListeningServers(): Promise<ServerInfo[]> {
@@ -240,12 +430,12 @@ async function getGpuInfo(): Promise<string> {
     const platform = os.platform();
 
     if (platform === 'darwin') {
-        const output = await execShell(`pmset -g thermlog | head -20`);
+        const output = await execShell(`pmset -g thermlog | head -20`, 2000);
         if (output.trim()) {
             return output.trim();
         }
 
-        return 'macOS GPU details are limited without sudo powermetrics. Try: sudo powermetrics --samplers gpu_power -n 1';
+        return 'macOS GPU/thermal snapshot unavailable right now (command timed out or returned no data).';
     }
 
     if (platform === 'win32' || platform === 'linux') {
@@ -285,8 +475,15 @@ class ResourceMonitorProvider implements vscode.WebviewViewProvider {
         webviewView.webview.onDidReceiveMessage(async message => {
             if (message.command === 'refresh') {
                 await this.refresh();
+                return;
+            }
+
+            if (message.command === 'exportSnapshot') {
+                await this.exportSnapshot();
             }
         });
+
+        this.view.webview.html = this.renderErrorState('Loading system telemetry...');
 
         this.refresh();
 
@@ -300,22 +497,99 @@ class ResourceMonitorProvider implements vscode.WebviewViewProvider {
             return;
         }
 
-        let counters = getCachedCounters(this.context);
-        const now = Date.now();
-        if (now - this.lastCounterSyncMs > 60_000) {
-            counters = await syncUsageCounters(this.context, {
-                incrementDownload: false,
-                incrementDeploy: false
-            });
-            this.lastCounterSyncMs = now;
+        try {
+            let counters = getCachedCounters(this.context);
+            const now = Date.now();
+            let snapshot: MonitorSnapshot;
+
+            if (now - this.lastCounterSyncMs > 60_000) {
+                snapshot = await collectSnapshot(this.context, {
+                    refreshCounters: true
+                });
+                this.lastCounterSyncMs = now;
+                counters = snapshot.counters;
+            } else {
+                snapshot = await collectSnapshot(this.context, {
+                    refreshCounters: false
+                });
+            }
+
+            this.view.webview.html = this.render(
+                snapshot.topProcesses,
+                snapshot.aiProcesses,
+                snapshot.servers,
+                snapshot.gpu,
+                counters
+            );
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.view.webview.html = this.renderErrorState(
+                `Refresh failed: ${message}. Click Refresh to try again.`
+            );
         }
+    }
 
-        const topProcesses = await getTopProcesses();
-        const aiProcesses = await getAISuspectProcesses();
-        const servers = await getListeningServers();
-        const gpu = await getGpuInfo();
+    async exportSnapshot(): Promise<void> {
+        try {
+            const snapshot = await collectSnapshot(this.context, {
+                refreshCounters: false
+            });
 
-        this.view.webview.html = this.render(topProcesses, aiProcesses, servers, gpu, counters);
+            const now = new Date();
+            const lines: string[] = [];
+            lines.push('AI Resource Monitor Snapshot');
+            lines.push(`Generated: ${now.toISOString()}`);
+            lines.push('');
+
+            lines.push('Community Counter');
+            lines.push(`Downloads: ${snapshot.counters.downloads}`);
+            lines.push(`Deploys: ${snapshot.counters.deploys}`);
+            lines.push(`Last Synced: ${snapshot.counters.lastUpdated}`);
+            lines.push('');
+
+            lines.push('AI / Agentic / Dev Processes');
+            lines.push('PID\tCPU%\tMEM%\tCommand');
+            if (snapshot.aiProcesses.length === 0) {
+                lines.push('No AI/dev-heavy process detected.');
+            } else {
+                for (const proc of snapshot.aiProcesses) {
+                    lines.push(`${proc.pid}\t${proc.cpu}\t${proc.mem}\t${proc.command}`);
+                }
+            }
+            lines.push('');
+
+            lines.push('Local Servers / Listening Ports');
+            lines.push('Process\tPID\tPort');
+            if (snapshot.servers.length === 0) {
+                lines.push('No listening servers detected.');
+            } else {
+                for (const server of snapshot.servers) {
+                    lines.push(`${server.process}\t${server.pid}\t${server.port}`);
+                }
+            }
+            lines.push('');
+
+            lines.push('Top CPU Processes');
+            lines.push('PID\tCPU%\tMEM%\tCommand');
+            for (const proc of snapshot.topProcesses) {
+                lines.push(`${proc.pid}\t${proc.cpu}\t${proc.mem}\t${proc.command}`);
+            }
+            lines.push('');
+
+            lines.push('GPU / Thermal Snapshot');
+            lines.push(snapshot.gpu);
+            lines.push('');
+
+            // Show snapshot in a status bar hover tooltip (no file saved)
+            const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+            statusBar.text = `$(file-text) AI Resource Monitor snapshot ready`;
+            statusBar.tooltip = lines.join('\n');
+            statusBar.show();
+            setTimeout(() => statusBar.dispose(), 120000);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            vscode.window.showErrorMessage(`Failed to export snapshot: ${message}`);
+        }
     }
 
     render(
@@ -411,6 +685,7 @@ class ResourceMonitorProvider implements vscode.WebviewViewProvider {
             </head>
             <body>
                 <button onclick="refresh()">Refresh</button>
+                <button onclick="exportSnapshot()">Export Snapshot</button>
 
                 <h2>Community Counter</h2>
                 <table>
@@ -476,6 +751,31 @@ class ResourceMonitorProvider implements vscode.WebviewViewProvider {
                     function refresh() {
                         vscode.postMessage({ command: 'refresh' });
                     }
+                    function exportSnapshot() {
+                        vscode.postMessage({ command: 'exportSnapshot' });
+                    }
+                </script>
+            </body>
+            </html>
+        `;
+    }
+
+    private renderErrorState(message: string): string {
+        return `
+            <!DOCTYPE html>
+            <html>
+            <body style="font-family: var(--vscode-font-family); padding: 12px; color: var(--vscode-foreground);">
+                <h3 style="margin-top: 0;">AI Resource Monitor</h3>
+                <p>${escapeHtml(message)}</p>
+                <button
+                    style="background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 10px; border-radius: 4px; cursor: pointer;"
+                    onclick="refresh()"
+                >Refresh</button>
+                <script>
+                    const vscode = acquireVsCodeApi();
+                    function refresh() {
+                        vscode.postMessage({ command: 'refresh' });
+                    }
                 </script>
             </body>
             </html>
@@ -491,8 +791,12 @@ class ResourceMonitorProvider implements vscode.WebviewViewProvider {
 
 export function activate(context: vscode.ExtensionContext): void {
     const provider = new ResourceMonitorProvider(context);
+    const statusBarMonitor = new StatusBarMonitor();
 
     void trackUsageOnActivate(context);
+    statusBarMonitor.start();
+
+    context.subscriptions.push(statusBarMonitor);
 
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(
@@ -511,6 +815,12 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.commands.registerCommand('aiResourceMonitor.refresh', async () => {
             await provider.refresh();
             vscode.window.showInformationMessage('AI Resource Monitor refreshed.');
+        })
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('aiResourceMonitor.exportSnapshot', async () => {
+            await provider.exportSnapshot();
         })
     );
 }

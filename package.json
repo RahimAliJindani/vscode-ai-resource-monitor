@@ -2,7 +2,7 @@
   "name": "ai-resource-monitor",
   "displayName": "AI Resource Monitor",
   "description": "Monitor CPU, memory, GPU, and local AI/dev server processes from VS Code.",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "publisher": "local",
   "license": "MIT",
   "keywords": [
@@ -19,9 +19,7 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished",
-    "onCommand:aiResourceMonitor.showPanel",
-    "onCommand:aiResourceMonitor.refresh"
+    "onStartupFinished"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -33,6 +31,10 @@
       {
         "command": "aiResourceMonitor.refresh",
         "title": "AI Resource Monitor: Refresh"
+      },
+      {
+        "command": "aiResourceMonitor.exportSnapshot",
+        "title": "AI Resource Monitor: Export Snapshot"
       }
     ],
     "viewsContainers": {
